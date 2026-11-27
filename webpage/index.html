@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Red Deer Railway — SMR Digital Twin & Energy Command</title>
+  <link rel="stylesheet" href="styles.css" />
+  <!-- Three.js & OrbitControls via CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+</head>
+<body>
+  <!-- 3D Viewport Container -->
+  <div id="canvas-container"></div>
+
+  <!-- Top Header Bar -->
+  <header class="hud-panel top-bar">
+    <div class="brand">
+      <div class="brand-badge">RDR</div>
+      <div>
+        <h1>Red Deer Railway — Digital Twin</h1>
+        <p class="subtitle">300.0 km Corridor • SMR Microgrid & Traction Energy Prototype</p>
+      </div>
+    </div>
+
+    <!-- Camera Presets -->
+    <div class="camera-controls">
+      <button class="cam-btn active" data-cam="chase">Chase Cam</button>
+      <button class="cam-btn" data-cam="side">Side Profile</button>
+      <button class="cam-btn" data-cam="drone">Drone Overview</button>
+      <button class="cam-btn" data-cam="free">Free Orbit</button>
+    </div>
+
+    <!-- Connection Status Pill -->
+    <div class="status-group">
+      <span id="connection-badge" class="status-pill local">
+        <span class="dot"></span>
+        <span id="connection-text">Local Physics Twin</span>
+      </span>
+    </div>
+  </header>
+
+  <!-- Left Panel: Live Train Telemetry, Position & Speed Controls -->
+  <aside class="hud-panel left-panel">
+    <h2 class="panel-title">EMU-6Car Telemetry</h2>
+
+    <div class="metric-grid">
+      <div class="metric-card">
+        <span class="label">Operating Mode</span>
+        <span id="val-mode" class="value mode-badge">ACCELERATING</span>
+      </div>
+      <div class="metric-card">
+        <span class="label">Speed</span>
+        <span class="value"><span id="val-speed">0.0</span> <small>km/h</small></span>
+      </div>
+      <div class="metric-card">
+        <span class="label">Corridor Position</span>
+        <span class="value"><span id="val-pos">0.00</span> <small>/ 300.0 km</small></span>
+      </div>
+      <div class="metric-card">
+        <span class="label">Traction Load</span>
+        <span class="value"><span id="val-power">0</span> <small>kW</small></span>
+      </div>
+    </div>
+
+    <!-- Interactive Corridor Position Scrubber -->
+    <div class="control-group">
+      <div class="control-header">
+        <label for="slider-position">Corridor Position Control</label>
+        <span id="val-pct">0%</span>
+      </div>
+      <input type="range" id="slider-position" min="0" max="300" step="0.5" value="0" />
+      <div class="waypoint-btn-group">
+        <button class="waypoint-btn" data-km="0">Station A (0 km)</button>
+        <button class="waypoint-btn" data-km="150">Midpoint (150 km)</button>
+        <button class="waypoint-btn" data-km="292">Approach B (292 km)</button>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2 class="panel-title">Simulation & Speed Controls</h2>
+
+    <!-- Time-Warp / Playback Speed Buttons -->
+    <div class="control-group">
+      <div class="control-header">
+        <label>Simulation Time Scale</label>
+        <span id="lbl-sim-speed">10x Live</span>
+      </div>
+      <div class="speed-btn-group">
+        <button class="speed-btn" data-scale="0">Pause</button>
+        <button class="speed-btn" data-scale="1">1x</button>
+        <button class="speed-btn active" data-scale="10">10x</button>
+        <button class="speed-btn" data-scale="25">25x</button>
+        <button class="speed-btn" data-scale="50">50x</button>
+      </div>
+    </div>
+
+    <!-- Target Cruise Speed Slider -->
+    <div class="control-group">
+      <div class="control-header">
+        <label for="slider-max-speed">Target Cruise Speed</label>
+        <span id="lbl-max-speed">100 km/h</span>
+      </div>
+      <input type="range" id="slider-max-speed" min="40" max="160" step="5" value="100" />
+    </div>
+
+    <div class="divider"></div>
+
+    <h2 class="panel-title">Power Demand & Source Outputs</h2>
+
+    <div class="control-group">
+      <div class="control-header">
+        <label for="slider-power">Traction Demand Multiplier</label>
+        <span id="lbl-power-mult">1.0x (1,200 kW peak)</span>
+      </div>
+      <input type="range" id="slider-power" min="0.5" max="3.5" step="0.1" value="1.0" />
+    </div>
+
+    <div class="control-group">
+      <div class="control-header">
+        <label for="slider-smr-cap">SMR Electrical Output</label>
+        <span id="lbl-smr-cap">10,000 kWe</span>
+      </div>
+      <input type="range" id="slider-smr-cap" min="2000" max="15000" step="500" value="10000" />
+    </div>
+
+    <div class="control-group">
+      <div class="control-header">
+        <label for="slider-grid-cap">Utility Grid Feeder Limit</label>
+        <span id="lbl-grid-cap">3,500 kW</span>
+      </div>
+      <input type="range" id="slider-grid-cap" min="500" max="5000" step="100" value="3500" />
+    </div>
+  </aside>
+
+  <!-- Right Panel: Energy Output & Power Flow Management -->
+  <aside class="hud-panel right-panel">
+    <h2 class="panel-title">Active Energy Feed</h2>
+
+    <div class="source-selector">
+      <button class="source-btn active smr" data-source="smr">
+        <span class="src-title">SMR Microgrid Feed</span>
+        <span class="src-sub">Dedicated Baseload + Co-Gen Steam</span>
+      </button>
+      <button class="source-btn grid" data-source="grid">
+        <span class="src-title">Utility Grid Feeder</span>
+        <span class="src-sub">Substation Tie-In • Constrained Peak</span>
+      </button>
+      <button class="source-btn dual" data-source="dual">
+        <span class="src-title">Hybrid Load Sharing</span>
+        <span class="src-sub">SMR Baseload + Grid Dispatch</span>
+      </button>
+    </div>
+
+    <!-- Shortfall Banner -->
+    <div id="shortfall-alert" class="alert-banner hidden">
+      <strong>SUPPLY DEFICIT:</strong> <span id="val-shortfall">0 kW</span> exceeds feeder capacity!
+    </div>
+
+    <div class="divider"></div>
+
+    <h2 class="panel-title">Energy Output & System Capacity</h2>
+
+    <div class="comparison-cards">
+      <!-- SMR Output Card -->
+      <div class="asset-card smr-card">
+        <div class="asset-header">
+          <span class="asset-name">SMR Microgrid Output</span>
+          <span id="smr-status" class="pill-ok">NOMINAL</span>
+        </div>
+        <div class="stat-row">
+          <span>Electrical Output:</span>
+          <strong id="smr-elec-out">10,000 kWe</strong>
+        </div>
+        <div class="stat-row">
+          <span>Traction Load Share:</span>
+          <strong id="smr-traction-share" class="emerald">0 kW</strong>
+        </div>
+        <div class="stat-row">
+          <span>Available Reserve:</span>
+          <strong id="smr-headroom">10,000 kW</strong>
+        </div>
+        <div class="stat-row total">
+          <span>Thermal Co-Gen (1.5x):</span>
+          <strong id="smr-thermal" class="emerald">15,000 kWt</strong>
+        </div>
+      </div>
+
+      <!-- Utility Grid Output Card -->
+      <div class="asset-card grid-card">
+        <div class="asset-header">
+          <span class="asset-name">Utility Grid Feeder</span>
+          <span id="grid-status" class="pill-ok">NOMINAL</span>
+        </div>
+        <div class="stat-row">
+          <span>Feeder Capacity:</span>
+          <strong id="grid-cap-val">3,500 kW</strong>
+        </div>
+        <div class="stat-row">
+          <span>Traction Load Share:</span>
+          <strong id="grid-traction-share" class="amber">0 kW</strong>
+        </div>
+        <div class="stat-row">
+          <span>Feeder Utilization:</span>
+          <strong id="grid-util-pct">0.0%</strong>
+        </div>
+        <div class="stat-row total">
+          <span>Supply Deficit:</span>
+          <strong id="grid-shortfall-val">0.0 kW</strong>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <h2 class="panel-title">Trip Energy Balance</h2>
+
+    <div class="energy-summary-grid">
+      <div class="energy-box">
+        <span class="label">Traction Consumed</span>
+        <strong id="val-cum-kwh">0.0 kWh</strong>
+      </div>
+      <div class="energy-box">
+        <span class="label">Regen Recovered</span>
+        <strong id="val-regen-kwh" class="emerald">0.0 kWh</strong>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Load Modular Scripts -->
+  <script src="scene3d.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

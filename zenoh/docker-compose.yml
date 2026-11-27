@@ -1,0 +1,9 @@
+services:
+  zenoh-router:
+    image: eclipse/zenoh:latest
+    container_name: zenoh-router
+    init: true
+    ports:
+      - "7447:7447"
+      - "8000:8000"
+    restart: unless-stopped
