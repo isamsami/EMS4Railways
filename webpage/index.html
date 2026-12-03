@@ -43,6 +43,10 @@
   <!-- Left Panel: Live Train Telemetry, Position & Speed Controls -->
   <aside class="hud-panel left-panel">
     <h2 class="panel-title">EMU-6Car Telemetry</h2>
+    <div class="metric-row">
+  <span>Sim Time:</span>
+  <strong id="val-sim-time">00:00</strong>
+  </div>
 
     <div class="metric-grid">
       <div class="metric-card">
@@ -120,9 +124,9 @@
     <div class="control-group">
       <div class="control-header">
         <label for="slider-max-speed">Target Cruise Speed</label>
-        <span id="lbl-max-speed">100 km/h</span>
+        <span id="lbl-max-speed">160 km/h</span>
       </div>
-      <input type="range" id="slider-max-speed" min="40" max="160" step="5" value="100" />
+      <input id="slider-max-speed" type="range" min="60" max="200" step="10" value="160" />
     </div>
 
     <div class="divider"></div>
@@ -140,17 +144,17 @@
     <div class="control-group">
       <div class="control-header">
         <label for="slider-smr-cap">SMR Electrical Output</label>
-        <span id="lbl-smr-cap">10,000 kWe</span>
+        <span id="lbl-smr-cap">80,000 kWe</span>
       </div>
-      <input type="range" id="slider-smr-cap" min="2000" max="15000" step="500" value="10000" />
+      <input id="slider-smr-cap" type="range" min="0" max="80000" step="1000" value="80000" />
     </div>
 
     <div class="control-group">
       <div class="control-header">
         <label for="slider-grid-cap">Utility Grid Feeder Limit</label>
-        <span id="lbl-grid-cap">3,500 kW</span>
+        <span id="lbl-grid-cap">3,600 kW</span>
       </div>
-      <input type="range" id="slider-grid-cap" min="500" max="5000" step="100" value="3500" />
+      <input id="slider-grid-cap" type="range" min="0" max="12000" step="500" value="3600" />
     </div>
   </aside>
 
