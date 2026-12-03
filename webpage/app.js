@@ -1,8 +1,8 @@
 /**
- * Red Deer Railway Digital Twin Controller (Zenoh Middleware + SMR Node Edition)
- * - Publishes & subscribes through the Zenoh REST Gateway (http://localhost:8090)
- * - Syncs with Omar's smr_node.py (Xe-100 SMR + Red Deer TSS flywheel/battery EMS)
- * - Seamlessly falls back to standalone browser physics when Zenoh is offline
+ * Red Deer Railway Digital Twin Controller (Single-Train Zenoh + Simulink S1 Edition)
+ * - Publishes live twin state through the Zenoh REST Gateway (http://localhost:8090)
+ * - Live mode: interactive single-train physics controlled by the user
+ * - Scenario 1: plays back data/PCTP_S1_20min_SIMULINK_ACTUAL_ZENOH.csv (20-min Simulink run)
  */
 
 const ZENOH_CONFIG = {
@@ -11,17 +11,13 @@ const ZENOH_CONFIG = {
   trainCommandTopic: "railway/train-001/command",
   smrTopic: "railway/source-smr-01/state",
   gridTopic: "railway/source-grid-01/state",
-  scenarioCommandTopic: "railway/scenario/command",
 };
+
+const S1_CSV_PATH = "../data/PCTP_S1_20min_SIMULINK_ACTUAL_ZENOH.csv";
 
 const state = {
   zenohConnected: false,
   dittoReachable: false,
-  externalSimActive: false,
-  externalSmrActive: false,
-  lastRemotePos: null,
-  lastRemoteUpdateMs: 0,
-  lastSmrUpdateMs: 0,
   isScrubbingPosition: false,
 
   segmentLengthKm: 300.0,
@@ -40,12 +36,14 @@ const state = {
   smrCapacityKw: 10000,
   gridCapacityKw: 3500,
   shortfallKw: 0.0,
-
-  // Live SMR Plant & Red Deer TSS Telemetry (from smr_node.py)
-  activeScenario: "live", // 'live' | 's1' | 's2' | 's3'
-  smrReactorStatus: "NOMINAL",
+  smrTripped: false,
   smrThermalMwt: 15.0,
-  tssData: null,
+
+  // Scenario & Simulink CSV State
+  activeScenario: "live", // 'live' | 's1' | 's2' | 's3'
+  s1Rows: null,
+  scenarioElapsedSec: 0.0,
+  tssMetrics: null,
 };
 
 const scene3D = new RailwayScene3D("canvas-container");
@@ -97,116 +95,100 @@ function setTrainPosition(km) {
   }
 }
 
-// ---- Scenario & SMR Node Controls ----
-const SCENARIO_CONFIGS = {
-  live: {
-    label: "Live Physics",
-    cmd: { scenario: "S1", source: "live", ems: "follow" },
-    source: "smr",
-    smrCap: 10000,
-    gridCap: 3500,
-    mult: 1.0,
-  },
-  s1: {
-    label: "Scenario 1 (Simulink Nominal)",
-    cmd: { scenario: "S1", source: "replay" },
-    source: "smr",
-    smrCap: 10000,
-    gridCap: 3500,
-    mult: 1.0,
-  },
-  s2: {
-    label: "Scenario 2 (Peak Hybrid)",
-    cmd: { scenario: "S1", source: "live", ems: "baseload" },
-    source: "dual",
-    smrCap: 10000,
-    gridCap: 3500,
-    mult: 1.5,
-  },
-  s3: {
-    label: "Scenario 3 (SMR Trip)",
-    cmd: { scenario: "S3", source: "replay" },
-    source: "smr",
-    smrCap: 0,
-    gridCap: 3500,
-    mult: 1.0,
-  },
-};
+// ---- Load & Parse Simulink Scenario 1 CSV ----
+async function ensureS1DataLoaded() {
+  if (state.s1Rows) return state.s1Rows;
+  try {
+    const res = await fetch(S1_CSV_PATH);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const lines = text.trim().split(/\r?\n/);
+    if (lines.length < 2) return null;
 
-function applyLocalControls(cfg) {
-  state.activeSource = cfg.source;
-  document.querySelectorAll(".source-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.source === cfg.source);
-  });
-
-  state.gridCapacityKw = cfg.gridCap;
-  document.getElementById("slider-grid-cap").value = cfg.gridCap;
-  document.getElementById("lbl-grid-cap").textContent = `${cfg.gridCap.toLocaleString()} kW`;
-
-  state.powerMultiplier = cfg.mult;
-  document.getElementById("slider-power").value = cfg.mult;
-  const peakKw = Math.round(1200 * cfg.mult);
-  document.getElementById("lbl-power-mult").textContent =
-    `${cfg.mult.toFixed(1)}x (${peakKw.toLocaleString()} kW peak)`;
-
-  if (!state.externalSmrActive) {
-    state.smrCapacityKw = cfg.smrCap;
-    state.smrReactorStatus = cfg.smrCap === 0 ? "TRIPPED" : "NOMINAL";
-    document.getElementById("slider-smr-cap").value = cfg.smrCap;
-    document.getElementById("lbl-smr-cap").textContent =
-      cfg.smrCap === 0 ? "0 kWe (TRIPPED)" : `${cfg.smrCap.toLocaleString()} kWe`;
+    const headers = lines[0].split(",").map((h) => h.trim());
+    state.s1Rows = lines.slice(1).map((line) => {
+      const vals = line.split(",");
+      const row = {};
+      headers.forEach((h, idx) => {
+        row[h] = h === "scenario" ? vals[idx] : parseFloat(vals[idx]);
+      });
+      return row;
+    });
+    return state.s1Rows;
+  } catch (err) {
+    console.warn(`Could not load ${S1_CSV_PATH}:`, err);
+    return null;
   }
 }
 
-async function sendScenarioCommand(payload) {
-  if (state.zenohConnected) {
-    try {
-      await fetch(`${ZENOH_CONFIG.gatewayUrl}/${ZENOH_CONFIG.scenarioCommandTopic}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      return;
-    } catch (_) {
-      // Fall back to local state changes if gateway is unreachable
-    }
-  }
+// ---- Scenario & SMR Trip/Restore Controls ----
+const SCENARIO_PRESETS = {
+  live: { label: "Live Physics", source: "smr", smrCap: 10000, gridCap: 3500, mult: 1.0, tripped: false },
+  s1:   { label: "S1: Simulink 20-Min Run", source: "smr", smrCap: 80000, gridCap: 3600, mult: 1.0, tripped: false },
+  s2:   { label: "S2: Peak Hybrid Load", source: "dual", smrCap: 10000, gridCap: 3500, mult: 1.5, tripped: false },
+  s3:   { label: "S3: SMR Outage", source: "grid", smrCap: 0, gridCap: 3500, mult: 1.0, tripped: true },
+};
 
-  // Standalone offline fallback when smr_node.py / Zenoh is offline
-  if (payload.command === "smr_trip") {
-    state.smrCapacityKw = 0;
-    state.smrReactorStatus = "TRIPPED";
-    document.getElementById("slider-smr-cap").value = 0;
-    document.getElementById("lbl-smr-cap").textContent = "0 kWe (TRIPPED)";
-  } else if (payload.command === "smr_restore") {
-    state.smrCapacityKw = 10000;
-    state.smrReactorStatus = "NOMINAL";
-    document.getElementById("slider-smr-cap").value = 10000;
-    document.getElementById("lbl-smr-cap").textContent = "10,000 kWe";
-  }
+function applyPreset(preset) {
+  state.activeSource = preset.source;
+  document.querySelectorAll(".source-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.source === preset.source);
+  });
+
+  state.smrTripped = preset.tripped;
+  state.smrCapacityKw = preset.smrCap;
+  document.getElementById("slider-smr-cap").value = Math.min(preset.smrCap, 15000);
+  document.getElementById("lbl-smr-cap").textContent =
+    preset.tripped ? "0 kWe (TRIPPED)" : `${preset.smrCap.toLocaleString()} kWe`;
+
+  state.gridCapacityKw = preset.gridCap;
+  document.getElementById("slider-grid-cap").value = Math.min(preset.gridCap, 5000);
+  document.getElementById("lbl-grid-cap").textContent = `${preset.gridCap.toLocaleString()} kW`;
+
+  state.powerMultiplier = preset.mult;
+  document.getElementById("slider-power").value = preset.mult;
+  const peakKw = Math.round(1200 * preset.mult);
+  document.getElementById("lbl-power-mult").textContent =
+    `${preset.mult.toFixed(1)}x (${peakKw.toLocaleString()} kW peak)`;
 }
 
 document.querySelectorAll(".scenario-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     document.querySelectorAll(".scenario-btn").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
 
     const key = btn.dataset.scenario;
-    const cfg = SCENARIO_CONFIGS[key] || SCENARIO_CONFIGS.live;
+    const preset = SCENARIO_PRESETS[key] || SCENARIO_PRESETS.live;
     state.activeScenario = key;
-    document.getElementById("lbl-scenario").textContent = cfg.label;
+    state.scenarioElapsedSec = 0.0;
+    document.getElementById("lbl-scenario").textContent = preset.label;
 
-    applyLocalControls(cfg);
-    sendScenarioCommand(cfg.cmd);
+    if (key === "s1") {
+      await ensureS1DataLoaded();
+      state.positionKm = 0.0;
+      state.cumulativeKwh = 0.0;
+      state.regenRecoveredKwh = 0.0;
+    } else {
+      state.tssMetrics = null;
+    }
+
+    applyPreset(preset);
   });
 });
 
 document.getElementById("btn-smr-trip").addEventListener("click", () => {
-  sendScenarioCommand({ command: "smr_trip" });
+  state.smrTripped = true;
+  state.smrCapacityKw = 0;
+  document.getElementById("slider-smr-cap").value = 0;
+  document.getElementById("lbl-smr-cap").textContent = "0 kWe (TRIPPED)";
 });
 
 document.getElementById("btn-smr-restore").addEventListener("click", () => {
-  sendScenarioCommand({ command: "smr_restore" });
+  state.smrTripped = false;
+  const restoredKw = state.activeScenario === "s1" ? 80000 : 10000;
+  state.smrCapacityKw = restoredKw;
+  document.getElementById("slider-smr-cap").value = Math.min(restoredKw, 15000);
+  document.getElementById("lbl-smr-cap").textContent = `${restoredKw.toLocaleString()} kWe`;
 });
 
 document.getElementById("btn-scen-restart").addEventListener("click", () => {
@@ -214,7 +196,8 @@ document.getElementById("btn-scen-restart").addEventListener("click", () => {
   state.speedKmh = 0;
   state.cumulativeKwh = 0;
   state.regenRecoveredKwh = 0;
-  sendScenarioCommand({ command: "restart" });
+  state.scenarioElapsedSec = 0;
+  state.mode = "accelerating";
 });
 
 // ---- Simulation Speed Button Bar Bindings ----
@@ -225,12 +208,6 @@ document.querySelectorAll(".speed-btn").forEach((btn) => {
     state.simTimeScale = parseFloat(btn.dataset.scale);
     document.getElementById("lbl-sim-speed").textContent =
       state.simTimeScale === 0 ? "Paused" : `${state.simTimeScale}x Live`;
-
-    if (state.simTimeScale === 0) {
-      sendScenarioCommand({ command: "pause" });
-    } else {
-      sendScenarioCommand({ command: "play", speed: state.simTimeScale });
-    }
   });
 });
 
@@ -259,6 +236,7 @@ document.getElementById("slider-power").addEventListener("input", (e) => {
 
 document.getElementById("slider-smr-cap").addEventListener("input", (e) => {
   state.smrCapacityKw = parseInt(e.target.value, 10);
+  state.smrTripped = state.smrCapacityKw === 0;
   document.getElementById("lbl-smr-cap").textContent =
     `${state.smrCapacityKw.toLocaleString()} kWe`;
 });
@@ -269,112 +247,17 @@ document.getElementById("slider-grid-cap").addEventListener("input", (e) => {
     `${state.gridCapacityKw.toLocaleString()} kW`;
 });
 
-// ---- Zenoh Middleware Sync (Poll smr_node.py + Publish Browser Train Telemetry) ----
-async function pollZenohState() {
+// ---- Zenoh Middleware Sync (Check Gateway Status & Publish Browser Twin Telemetry) ----
+async function checkZenohConnection() {
   try {
     const res = await fetch(`${ZENOH_CONFIG.gatewayUrl}/state`);
     if (!res.ok) throw new Error("Zenoh gateway offline");
-
     const data = await res.json();
     state.zenohConnected = true;
     state.dittoReachable = Boolean(data.dittoReachable);
-
-    const trainEntity = data.entities?.["train-001"];
-    const smrEntity = data.entities?.["source-smr-01"];
-    const gridEntity = data.entities?.["source-grid-01"];
-    const smrPlant = data.entities?.["smr-plant-01"];
-    const tssEntity = data.entities?.["tss-reddeer-01"];
-    const scenEntity = data.entities?.["scenario-01"];
-
-    // 1. Sync live SMR output & reactor status from smr_node.py (--drive-dashboard)
-    if (smrEntity && smrEntity.source !== "browser-twin") {
-      state.externalSmrActive = true;
-      state.lastSmrUpdateMs = performance.now();
-      const props = smrEntity.features?.supply?.properties || {};
-      if (typeof props.availableCapacityKw === "number") {
-        state.smrCapacityKw = Math.round(props.availableCapacityKw);
-        document.getElementById("slider-smr-cap").value = Math.min(state.smrCapacityKw, 15000);
-        document.getElementById("lbl-smr-cap").textContent =
-          `${state.smrCapacityKw.toLocaleString()} kWe`;
-      }
-      state.smrReactorStatus = (props.status || "NOMINAL").toUpperCase();
-    } else if (performance.now() - state.lastSmrUpdateMs > 2500) {
-      state.externalSmrActive = false;
-    }
-
-    if (smrPlant?.features?.reactor?.properties) {
-      const rProps = smrPlant.features.reactor.properties;
-      state.smrReactorStatus = rProps.status || state.smrReactorStatus;
-      if (typeof rProps.thermalPowerMWt === "number") {
-        state.smrThermalMwt = rProps.thermalPowerMWt;
-      }
-    }
-
-    // 2. Sync Red Deer TSS dispatch (10 MW SMR local share, grid ramp, flywheel, battery)
-    if (tssEntity?.features) {
-      state.tssData = tssEntity.features;
-    } else if (!state.externalSmrActive) {
-      state.tssData = null;
-    }
-
-    // 3. Sync active scenario label if changed externally (e.g., terminal hotkeys)
-    if (scenEntity?.features?.scenario?.properties && state.activeScenario !== "live") {
-      const sp = scenEntity.features.scenario.properties;
-      document.getElementById("lbl-scenario").textContent =
-        `${sp.id} (${String(sp.source || "live").toUpperCase()})`;
-    }
-
-    // 4. Sync Utility Grid capacity if published externally
-    if (gridEntity && gridEntity.source !== "browser-twin") {
-      const remoteGridCap = gridEntity.features?.supply?.properties?.availableCapacityKw;
-      if (typeof remoteGridCap === "number") {
-        state.gridCapacityKw = remoteGridCap;
-        document.getElementById("slider-grid-cap").value = remoteGridCap;
-        document.getElementById("lbl-grid-cap").textContent =
-          `${remoteGridCap.toLocaleString()} kW`;
-      }
-    }
-
-    // 5. Yield train physics only if an external train sim is actively driving train-001
-    if (trainEntity && trainEntity.source !== "browser-twin") {
-      const features = trainEntity.features || {};
-      const remotePos = features.position?.properties?.distanceKm;
-      const remoteSpeed = features.motion?.properties?.speedKmh;
-
-      if (
-        !state.isScrubbingPosition &&
-        typeof remotePos === "number" &&
-        (state.lastRemotePos === null || Math.abs(remotePos - state.lastRemotePos) > 0.0001)
-      ) {
-        state.externalSimActive = true;
-        state.lastRemotePos = remotePos;
-        state.lastRemoteUpdateMs = performance.now();
-
-        state.positionKm = remotePos;
-        state.segmentLengthKm =
-          features.position?.properties?.segmentLengthKm ?? state.segmentLengthKm;
-        state.speedKmh = remoteSpeed ?? state.speedKmh;
-        state.mode = features.motion?.properties?.operatingMode ?? state.mode;
-
-        const rawPower = features.energy?.properties?.instantPowerKw ?? state.powerKw;
-        state.powerKw = rawPower * state.powerMultiplier;
-        state.cumulativeKwh =
-          (features.energy?.properties?.cumulativeEnergyKwh ?? state.cumulativeKwh) *
-          state.powerMultiplier;
-        state.regenRecoveredKwh =
-          features.energy?.properties?.regenRecoveredKwh ?? state.regenRecoveredKwh;
-        return;
-      }
-    }
-
-    if (performance.now() - state.lastRemoteUpdateMs > 2000) {
-      state.externalSimActive = false;
-    }
   } catch (_) {
     state.zenohConnected = false;
     state.dittoReachable = false;
-    state.externalSimActive = false;
-    state.externalSmrActive = false;
   }
 }
 
@@ -417,6 +300,7 @@ async function publishTelemetryToZenoh() {
         cumulativeEnergyKwh: Number(state.cumulativeKwh.toFixed(2)),
         regenRecoveredKwh: Number(state.regenRecoveredKwh.toFixed(2)),
         activeFeed: state.activeSource,
+        scenario: state.activeScenario,
       },
     },
   };
@@ -429,7 +313,7 @@ async function publishTelemetryToZenoh() {
         allocatedLoadKw: Number(smrLoadKw.toFixed(1)),
         availableHeadroomKw: Number(Math.max(state.smrCapacityKw - smrLoadKw, 0).toFixed(1)),
         thermalOutputKwt: Math.round(state.smrCapacityKw * 1.5),
-        status: smrLoadKw > state.smrCapacityKw ? "overload" : "nominal",
+        status: state.smrTripped ? "tripped" : smrLoadKw > state.smrCapacityKw ? "overload" : "nominal",
       },
     },
   };
@@ -454,15 +338,11 @@ async function publishTelemetryToZenoh() {
     });
 
   try {
-    const posts = [postJson(ZENOH_CONFIG.gridTopic, gridFeatures)];
-    if (!state.externalSimActive) {
-      posts.push(postJson(ZENOH_CONFIG.trainTopic, trainFeatures));
-    }
-    // Never overwrite source-smr-01 when Omar's smr_node.py is publishing live reactor state
-    if (!state.externalSmrActive) {
-      posts.push(postJson(ZENOH_CONFIG.smrTopic, smrFeatures));
-    }
-    await Promise.all(posts);
+    await Promise.all([
+      postJson(ZENOH_CONFIG.trainTopic, trainFeatures),
+      postJson(ZENOH_CONFIG.smrTopic, smrFeatures),
+      postJson(ZENOH_CONFIG.gridTopic, gridFeatures),
+    ]);
   } catch (_) {
     // Fallback gracefully if bridge stops mid-session
   }
@@ -484,7 +364,69 @@ async function publishPositionCommandToZenoh(newKm) {
   }
 }
 
-// ---- Standalone Browser Physics Engine ----
+// ---- Scenario 1 Playback From PCTP_S1_20min_SIMULINK_ACTUAL_ZENOH.csv ----
+function stepScenario1FromCsv(dt) {
+  const rows = state.s1Rows;
+  if (!rows || rows.length === 0) {
+    stepLocalPhysics(dt);
+    return;
+  }
+
+  state.scenarioElapsedSec += dt;
+  const maxTime = rows[rows.length - 1].time_s || 1200;
+  if (state.scenarioElapsedSec > maxTime) {
+    state.scenarioElapsedSec = 0;
+    state.positionKm = 0;
+  }
+
+  const idx = Math.min(Math.floor(state.scenarioElapsedSec), rows.length - 1);
+  const row = rows[idx];
+
+  // Traction load from Simulink CSV (MW -> kW)
+  const loadKw = (row.railway_load_MW || 0) * 1000 * state.powerMultiplier;
+  state.powerKw = loadKw;
+
+  // Smoothly derive train speed & corridor distance from Simulink load profile
+  const targetSpeed =
+    loadKw < -100
+      ? Math.max(40, state.maxSpeedKmh * 0.55)
+      : loadKw > 500
+        ? Math.min(160, state.maxSpeedKmh * (0.75 + Math.min(loadKw / 20000, 0.35)))
+        : 0;
+  state.speedKmh += (targetSpeed - state.speedKmh) * Math.min(dt * 0.5, 1.0);
+  if (!state.isScrubbingPosition) {
+    state.positionKm =
+      (state.positionKm + ((state.speedKmh / 3.6) * dt) / 1000) % state.segmentLengthKm;
+  }
+
+  if (loadKw < -50) state.mode = "braking";
+  else if (loadKw > 4000) state.mode = "accelerating";
+  else if (loadKw > 500) state.mode = "cruising";
+  else state.mode = "station dwell";
+
+  if (loadKw >= 0) state.cumulativeKwh += loadKw * (dt / 3600);
+  else state.regenRecoveredKwh += Math.abs(loadKw) * (dt / 3600);
+
+  // Sync exact Simulink SMR & Red Deer TSS values
+  const smrTotalKw = state.smrTripped ? 0 : (row.smr_total_MW ?? 80) * 1000;
+  state.smrCapacityKw = Math.round(smrTotalKw);
+  state.smrThermalMwt = (smrTotalKw / 80000) * 200.0;
+  document.getElementById("slider-smr-cap").value = Math.min(state.smrCapacityKw, 15000);
+  document.getElementById("lbl-smr-cap").textContent = state.smrTripped
+    ? "0 kWe (TRIPPED)"
+    : `${state.smrCapacityKw.toLocaleString()} kWe`;
+
+  state.tssMetrics = {
+    smrLocalKw: state.smrTripped ? 0 : (row.smr_local_MW ?? 10) * 1000,
+    gridKw: (row.grid_MW ?? 0) * 1000,
+    flySoc: row.flywheel_SOC_percent ?? 80.0,
+    battSoc: row.battery_SOC_percent ?? 80.0,
+    unservedKw: (row.unserved_MW ?? 0) * 1000,
+    exportKw: (row.export_MW ?? 0) * 1000,
+  };
+}
+
+// ---- Standalone Browser Physics Engine (Live Mode) ----
 function stepLocalPhysics(dt) {
   if (dt <= 0 || state.isScrubbingPosition) return;
 
@@ -544,15 +486,15 @@ function updateDashboard() {
 
   if (state.zenohConnected && state.dittoReachable) {
     badge.className = "status-pill ditto";
-    badgeText.textContent = state.externalSmrActive
-      ? "Zenoh + Ditto + SMR Live"
-      : "Zenoh + Ditto Live (Web Twin)";
+    badgeText.textContent =
+      state.activeScenario === "s1" ? "Zenoh + Ditto (S1 Simulink)" : "Zenoh + Ditto Live";
   } else if (state.zenohConnected) {
     badge.className = "status-pill ditto";
     badgeText.textContent = "Zenoh Bus Active (Ditto Offline)";
   } else {
     badge.className = "status-pill local";
-    badgeText.textContent = "Standalone Demo Twin";
+    badgeText.textContent =
+      state.activeScenario === "s1" ? "Simulink S1 CSV Twin" : "Local Physics Twin";
   }
 
   // Train Telemetry & Position Slider Sync
@@ -586,15 +528,17 @@ function updateDashboard() {
     activeCapacityKw = state.smrCapacityKw + state.gridCapacityKw;
   }
 
-  // Red Deer TSS Storage & Dispatch (from smr_node.py when active)
-  const tss = state.tssData;
-  const tssSmrLocalKw = tss
-    ? (tss.supply?.properties?.smrLocalMW ?? 0) * 1000
-    : Math.min(smrLoadKw, 10000);
-  const flySoc = tss ? (tss.flywheel?.properties?.socPct ?? 80.0) : 80.0;
-  const battSoc = tss ? (tss.battery?.properties?.socPct ?? 80.0) : 80.0;
-  const tssUnservedKw = tss ? (tss.balance?.properties?.unservedMW ?? 0) * 1000 : 0;
-  const tssExportKw = tss ? (tss.balance?.properties?.exportMW ?? 0) * 1000 : 0;
+  // Red Deer TSS Storage & Dispatch (populated in Scenario 1 from Simulink CSV)
+  const tss = state.tssMetrics;
+  const tssSmrLocalKw = tss ? tss.smrLocalKw : Math.min(smrLoadKw, 10000);
+  const flySoc = tss ? tss.flySoc : 80.0;
+  const battSoc = tss ? tss.battSoc : 80.0;
+  const tssUnservedKw = tss ? tss.unservedKw : 0;
+  const tssExportKw = tss ? tss.exportKw : 0;
+
+  if (tss) {
+    gridLoadKw = tss.gridKw;
+  }
 
   state.shortfallKw = Math.max(demandKw - activeCapacityKw, tssUnservedKw);
 
@@ -615,29 +559,21 @@ function updateDashboard() {
     `${Math.round(smrLoadKw).toLocaleString()} kW`;
   document.getElementById("smr-headroom").textContent =
     `${Math.round(smrHeadroom).toLocaleString()} kW`;
-
-  const thermalText = state.externalSmrActive
-    ? `${state.smrThermalMwt.toFixed(1)} MWt`
-    : `${Math.round(state.smrCapacityKw * 1.5).toLocaleString()} kWt`;
-  document.getElementById("smr-thermal").textContent = thermalText;
+  document.getElementById("smr-thermal").textContent =
+    state.activeScenario === "s1"
+      ? `${state.smrThermalMwt.toFixed(1)} MWt`
+      : `${Math.round(state.smrCapacityKw * 1.5).toLocaleString()} kWt`;
 
   const smrStatus = document.getElementById("smr-status");
-  const isTripped =
-    state.smrReactorStatus === "TRIPPED" || state.smrReactorStatus === "OPTIMAL"
-      ? state.smrReactorStatus === "TRIPPED"
-      : state.smrCapacityKw <= 0;
-
-  if (isTripped || smrLoadKw > state.smrCapacityKw) {
+  if (state.smrTripped || state.smrCapacityKw <= 0) {
     smrStatus.className = "pill-warn";
-    smrStatus.textContent = isTripped ? "TRIPPED" : "OVERLOAD";
+    smrStatus.textContent = "TRIPPED";
+  } else if (smrLoadKw > state.smrCapacityKw) {
+    smrStatus.className = "pill-warn";
+    smrStatus.textContent = "OVERLOAD";
   } else {
     smrStatus.className = "pill-ok";
-    smrStatus.textContent =
-      state.activeSource === "grid"
-        ? "STANDBY"
-        : state.smrReactorStatus === "RESTARTING"
-          ? "RESTARTING"
-          : "NOMINAL";
+    smrStatus.textContent = state.activeSource === "grid" ? "STANDBY" : "NOMINAL";
   }
 
   // Utility Grid Output Metrics
@@ -657,7 +593,8 @@ function updateDashboard() {
     gridStatus.textContent = "CONSTRAINED";
   } else {
     gridStatus.className = "pill-ok";
-    gridStatus.textContent = state.activeSource === "smr" ? "STANDBY" : "NOMINAL";
+    gridStatus.textContent =
+      state.activeSource === "smr" && gridLoadKw === 0 ? "STANDBY" : "NOMINAL";
   }
 
   // Red Deer TSS Storage Card Updates
@@ -676,7 +613,7 @@ function updateDashboard() {
     tssStatus.textContent = "UNSERVED";
   } else {
     tssStatus.className = "pill-ok";
-    tssStatus.textContent = tss ? "LIVE EMS" : "BALANCED";
+    tssStatus.textContent = tss ? "SIMULINK S1" : "BALANCED";
   }
 
   // Cumulative Trip Energy Balance
@@ -687,7 +624,7 @@ function updateDashboard() {
 
 // ---- Sync & Animation Loops ----
 async function syncWithZenoh() {
-  await pollZenohState();
+  await checkZenohConnection();
   await publishTelemetryToZenoh();
 }
 
@@ -699,8 +636,13 @@ function animate(now) {
   const rawDt = Math.min((now - lastFrameTime) / 1000, 0.1);
   lastFrameTime = now;
 
-  if (!state.externalSimActive && state.simTimeScale > 0) {
-    stepLocalPhysics(rawDt * state.simTimeScale);
+  if (state.simTimeScale > 0) {
+    const scaledDt = rawDt * state.simTimeScale;
+    if (state.activeScenario === "s1") {
+      stepScenario1FromCsv(scaledDt);
+    } else {
+      stepLocalPhysics(scaledDt);
+    }
   }
 
   updateDashboard();
