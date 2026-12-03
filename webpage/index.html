@@ -81,6 +81,26 @@
 
     <h2 class="panel-title">Simulation & Speed Controls</h2>
 
+    <!-- scenario options -->
+    <div class="control-group">
+      <div class="control-header">
+        <label>Active Run Profile</label>
+        <span id="lbl-scenario">Live Physics</span>
+      </div>
+      <div class="scenario-btn-group">
+        <button class="scenario-btn active" data-scenario="live">Live</button>
+        <button class="scenario-btn" data-scenario="s1">Scenario 1</button>
+        <button class="scenario-btn" data-scenario="s2">Scenario 2</button>
+        <button class="scenario-btn" data-scenario="s3">Scenario 3</button>
+      </div>
+    </div>
+    <!-- SMR Output Controls -->
+     <div class="waypoint-btn-group">
+        <button class="waypoint-btn" id="btn-smr-trip">Trip SMR</button>
+        <button class="waypoint-btn" id="btn-smr-restore">Restore SMR</button>
+        <button class="waypoint-btn" id="btn-scen-restart">Restart Run</button>
+      </div>
+
     <!-- Time-Warp / Playback Speed Buttons -->
     <div class="control-group">
       <div class="control-header">
@@ -213,6 +233,30 @@
     </div>
 
     <div class="divider"></div>
+
+    <!-- Red Deer TSS Storage (Flywheel + Battery) Card -->
+      <div class="asset-card tss-card">
+        <div class="asset-header">
+          <span class="asset-name">Red Deer TSS Storage &amp; Dispatch</span>
+          <span id="tss-status" class="pill-ok">BALANCED</span>
+        </div>
+        <div class="stat-row">
+          <span>SMR Local Share (10 MW cap):</span>
+          <strong id="tss-smr-local" class="emerald">0 kW</strong>
+        </div>
+        <div class="stat-row">
+          <span>Flywheel (3 MW) SOC:</span>
+          <strong id="tss-fly-soc">80.0%</strong>
+        </div>
+        <div class="stat-row">
+          <span>Battery (8 MW) SOC:</span>
+          <strong id="tss-batt-soc">80.0%</strong>
+        </div>
+        <div class="stat-row total">
+          <span>TSS Unserved / Export:</span>
+          <strong id="tss-net-bal">0.0 kW</strong>
+        </div>
+      </div>
 
     <h2 class="panel-title">Trip Energy Balance</h2>
 
