@@ -505,9 +505,6 @@ function stepScenarioFromCsv(dt) {
   state.positionKm = (state.simElapsedSec / maxTime) * state.segmentLengthKm;
   applyCsvRowAtTime(state.simElapsedSec, dt);
 }
-
-
-
 // ---- Standalone Browser Physics Engine (Live Mode — Calibrated to Scenario 1) ----
 function stepLocalPhysics(dt) {
   if (dt <= 0 || state.isScrubbingPosition) return;

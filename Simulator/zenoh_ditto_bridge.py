@@ -1,18 +1,6 @@
 """
 Zenoh-to-Eclipse Ditto Bridge + Browser REST Gateway (`zenoh_ditto_bridge.py`)
 
-Features:
-1. Subscribes to all railway telemetry on Zenoh ('railway/**/state') and forwards
-   updates to Eclipse Ditto's REST API (auto-creating Things on 404).
-2. Runs a lightweight CORS-enabled HTTP gateway on http://localhost:8090 so the
-   browser dashboard can:
-   - POST telemetry into Zenoh ('POST /railway/train-001/state')
-   - GET the latest cached Zenoh telemetry ('GET /state') without Ditto CORS issues
-3. Logs Ditto connection drops ONLY ONCE until Ditto recovers.
-"""
-"""
-Zenoh-to-Eclipse Ditto Bridge + Browser REST Gateway (`zenoh_ditto_bridge.py`)
-
 Aligned with:
 - railway:train-001
 - railway:source-smr-01
@@ -20,7 +8,8 @@ Aligned with:
 - Policy: railway:default-policy
 
 Features:
-- Logs Ditto connection drops and HTTP warnings ONLY ONCE until state changes or recovers.
+- Logs Ditto connection drops ONLY ONCE until Ditto recovers.
+- Uses a 10s retry cooldown when Ditto is offline so Zenoh stays fast.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,17 +36,19 @@ ZENOH_KEY_PREFIX = CONFIG["zenoh"]["key_prefix"]
 THING_NAMESPACE = CONFIG["train"]["thing_id"].split(":", 1)[0]
 DEFAULT_POLICY_ID = f"{THING_NAMESPACE}:default-policy"
 GATEWAY_PORT = 8090
+DITTO_RETRY_COOLDOWN_SEC = 10.0
 
 # State & Warning Deduplication Tracking
 DITTO_REACHABLE = None
-ACTIVE_WARNINGS = {}  # { warning_key: last_message_str }
+LAST_DITTO_RETRY = 0.0
+ACTIVE_WARNINGS = {}
 LATEST_ZENOH_STATE = {}
 STATE_LOCK = threading.Lock()
 
 
 def log_warning_once(warning_key, message):
-    """Print a warning only the first time it occurs (or if the error message changes)."""
-    if ACTIVE_WARNINGS.get(warning_key) != message:
+    """Print a warning only the first time it occurs."""
+    if warning_key not in ACTIVE_WARNINGS:
         ACTIVE_WARNINGS[warning_key] = message
         print(f"\n[warning] {message}")
         print("          (Suppressing duplicate warnings until resolved...)\n")
@@ -72,14 +63,20 @@ def clear_warning(warning_key, recovery_message=None):
 
 
 def forward_to_ditto(short_id, features_payload):
-    """Send feature updates to Eclipse Ditto; auto-create Thing with railway:default-policy if 404."""
-    global DITTO_REACHABLE
+    """Send feature updates to Eclipse Ditto; auto-create Thing if 404."""
+    global DITTO_REACHABLE, LAST_DITTO_RETRY
+
+    # If Ditto is down, wait for the cooldown before probing again
+    now = time.time()
+    if DITTO_REACHABLE is False and (now - LAST_DITTO_RETRY) < DITTO_RETRY_COOLDOWN_SEC:
+        return
+    LAST_DITTO_RETRY = now
 
     thing_id = f"{THING_NAMESPACE}:{short_id}"
     features_url = f"{DITTO_BASE_URL}/{thing_id}/features"
 
     try:
-        response = requests.put(features_url, auth=DITTO_AUTH, json=features_payload, timeout=2)
+        response = requests.put(features_url, auth=DITTO_AUTH, json=features_payload, timeout=1.5)
 
         if response.status_code == 404:
             thing_url = f"{DITTO_BASE_URL}/{thing_id}"
@@ -89,16 +86,14 @@ def forward_to_ditto(short_id, features_payload):
                 "attributes": {"createdBy": "zenoh-ditto-bridge"},
                 "features": features_payload,
             }
-            response = requests.put(thing_url, auth=DITTO_AUTH, json=full_thing, timeout=2)
+            response = requests.put(thing_url, auth=DITTO_AUTH, json=full_thing, timeout=1.5)
 
-        # Ditto network connection succeeded
         if DITTO_REACHABLE is not True:
             DITTO_REACHABLE = True
             clear_warning("ditto_connection")
             print(f"[ok] Connected to Ditto — forwarding Zenoh updates (HTTP {response.status_code}).")
 
-        # Check HTTP status per entity (deduplicated)
-        status_key = f"http_status:{thing_id}"
+        status_key = f"http_status:{thing_id}:{response.status_code}"
         if response.status_code not in (200, 201, 204):
             log_warning_once(
                 status_key,
@@ -107,13 +102,13 @@ def forward_to_ditto(short_id, features_payload):
         else:
             clear_warning(status_key, f"Ditto updates for '{thing_id}' recovered (HTTP {response.status_code}).")
 
-    except requests.exceptions.RequestException as e:
+    except requests.exceptions.RequestException:
         if DITTO_REACHABLE is not False:
             DITTO_REACHABLE = False
-        log_warning_once(
-            "ditto_connection",
-            f"Failed to reach Ditto ({e}). Zenoh gateway remains active.",
-        )
+            log_warning_once(
+                "ditto_connection",
+                f"Failed to reach Ditto at '{DITTO_BASE_URL}'. Zenoh gateway remains active (retrying every {int(DITTO_RETRY_COOLDOWN_SEC)}s).",
+            )
 
 
 def on_zenoh_sample(sample):
