@@ -111,11 +111,83 @@ document.querySelectorAll(".waypoint-btn[data-km]").forEach((btn) => {
   });
 });
 
+function getScenarioMaxTime() {
+  const rows = state.csvCache[state.activeScenario];
+  if (rows && rows.length > 0) {
+    return rows[rows.length - 1].time_s || 1200;
+  }
+  return 1200;
+}
+
 function setTrainPosition(km) {
   state.positionKm = Math.max(0, Math.min(km, state.segmentLengthKm));
-  if (state.positionKm < state.segmentLengthKm - 5.0 && state.mode === "braking") {
-    state.mode = state.speedKmh < state.maxSpeedKmh ? "accelerating" : "cruising";
+
+  if (isCsvScenario()) {
+    // Lock scenario clock to corridor position (0 km = 00:00, 300 km = 20:00)
+    const maxTime = getScenarioMaxTime();
+    state.simElapsedSec = (state.positionKm / state.segmentLengthKm) * maxTime;
+    applyCsvRowAtTime(state.simElapsedSec, 0);
+  } else {
+    // In Live / S2 physics, sync clock to estimated travel time at current max speed
+    state.simElapsedSec = (state.positionKm / Math.max(state.maxSpeedKmh, 1)) * 3600;
+    if (state.positionKm < state.segmentLengthKm - 5.0 && state.mode === "braking") {
+      state.mode = state.speedKmh < state.maxSpeedKmh ? "accelerating" : "cruising";
+    }
   }
+}
+
+// ---- Apply Simulink CSV Row at a Specific Timestamp ----
+function applyCsvRowAtTime(elapsedSec, dt = 0) {
+  const rows = state.csvCache[state.activeScenario];
+  if (!rows || rows.length === 0) return;
+
+  const idx = Math.max(0, Math.min(Math.floor(elapsedSec), rows.length - 1));
+  const row = rows[idx];
+
+  const loadKw = (row.railway_load_MW || 0) * 1000 * state.powerMultiplier;
+  state.powerKw = loadKw;
+
+  const targetSpeed =
+    loadKw < -100
+      ? Math.max(40, state.maxSpeedKmh * 0.55)
+      : loadKw > 500
+        ? Math.min(state.maxSpeedKmh, state.maxSpeedKmh * (0.75 + Math.min(loadKw / 20000, 0.25)))
+        : 0;
+
+  if (dt > 0) {
+    state.speedKmh += (targetSpeed - state.speedKmh) * Math.min(dt * 0.5, 1.0);
+    if (loadKw >= 0) state.cumulativeKwh += loadKw * (dt / 3600);
+    else state.regenRecoveredKwh += Math.abs(loadKw) * (dt / 3600);
+  } else {
+    // Immediate snap when scrubbing position/time
+    state.speedKmh = targetSpeed;
+  }
+
+  if (loadKw < -50) state.mode = "braking";
+  else if (loadKw > 4000) state.mode = "accelerating";
+  else if (loadKw > 500) state.mode = "cruising";
+  else state.mode = "station dwell";
+
+  const csvSmrKw = (row.smr_total_MW ?? 80) * 1000;
+  const isTripped = state.manualSmrTrip || csvSmrKw <= 0;
+  const smrTotalKw = isTripped ? 0 : csvSmrKw;
+
+  state.smrTripped = isTripped;
+  state.smrCapacityKw = Math.round(smrTotalKw);
+  state.smrThermalMwt = (smrTotalKw / S1_DEFAULTS.smrTotalKw) * S1_DEFAULTS.smrThermalMwt;
+  document.getElementById("slider-smr-cap").value = state.smrCapacityKw;
+  document.getElementById("lbl-smr-cap").textContent = isTripped
+    ? "0 kWe (TRIPPED)"
+    : `${state.smrCapacityKw.toLocaleString()} kWe`;
+
+  state.tssMetrics = {
+    smrLocalKw: isTripped ? 0 : (row.smr_local_MW ?? 10) * 1000,
+    gridKw: (row.grid_MW ?? 0) * 1000,
+    flySoc: row.flywheel_SOC_percent ?? 80.0,
+    battSoc: row.battery_SOC_percent ?? 80.0,
+    unservedKw: (row.unserved_MW ?? 0) * 1000,
+    exportKw: (row.export_MW ?? 0) * 1000,
+  };
 }
 
 // ---- Load & Parse Simulink Scenario CSV (S1 / S3) ----
@@ -419,60 +491,22 @@ function stepScenarioFromCsv(dt) {
     return;
   }
 
-  state.simElapsedSec += dt;
-  const maxTime = rows[rows.length - 1].time_s || 1200;
+  if (state.isScrubbingPosition) return;
+
+  const maxTime = getScenarioMaxTime();
+  state.simElapsedSec += dt; // dt is already scaled by state.simTimeScale
   if (state.simElapsedSec > maxTime) {
     state.simElapsedSec = 0;
-    state.positionKm = 0;
+    state.cumulativeKwh = 0;
+    state.regenRecoveredKwh = 0;
   }
 
-  const idx = Math.min(Math.floor(state.simElapsedSec), rows.length - 1);
-  const row = rows[idx];
-
-  const loadKw = (row.railway_load_MW || 0) * 1000 * state.powerMultiplier;
-  state.powerKw = loadKw;
-
-  const targetSpeed =
-    loadKw < -100
-      ? Math.max(40, state.maxSpeedKmh * 0.55)
-      : loadKw > 500
-        ? Math.min(state.maxSpeedKmh, state.maxSpeedKmh * (0.75 + Math.min(loadKw / 20000, 0.25)))
-        : 0;
-  state.speedKmh += (targetSpeed - state.speedKmh) * Math.min(dt * 0.5, 1.0);
-  if (!state.isScrubbingPosition) {
-    state.positionKm =
-      (state.positionKm + ((state.speedKmh / 3.6) * dt) / 1000) % state.segmentLengthKm;
-  }
-
-  if (loadKw < -50) state.mode = "braking";
-  else if (loadKw > 4000) state.mode = "accelerating";
-  else if (loadKw > 500) state.mode = "cruising";
-  else state.mode = "station dwell";
-
-  if (loadKw >= 0) state.cumulativeKwh += loadKw * (dt / 3600);
-  else state.regenRecoveredKwh += Math.abs(loadKw) * (dt / 3600);
-
-  const csvSmrKw = (row.smr_total_MW ?? 80) * 1000;
-  const isTripped = state.manualSmrTrip || csvSmrKw <= 0;
-  const smrTotalKw = isTripped ? 0 : csvSmrKw;
-
-  state.smrTripped = isTripped;
-  state.smrCapacityKw = Math.round(smrTotalKw);
-  state.smrThermalMwt = (smrTotalKw / S1_DEFAULTS.smrTotalKw) * S1_DEFAULTS.smrThermalMwt;
-  document.getElementById("slider-smr-cap").value = state.smrCapacityKw;
-  document.getElementById("lbl-smr-cap").textContent = isTripped
-    ? "0 kWe (TRIPPED)"
-    : `${state.smrCapacityKw.toLocaleString()} kWe`;
-
-  state.tssMetrics = {
-    smrLocalKw: isTripped ? 0 : (row.smr_local_MW ?? 10) * 1000,
-    gridKw: (row.grid_MW ?? 0) * 1000,
-    flySoc: row.flywheel_SOC_percent ?? 80.0,
-    battSoc: row.battery_SOC_percent ?? 80.0,
-    unservedKw: (row.unserved_MW ?? 0) * 1000,
-    exportKw: (row.export_MW ?? 0) * 1000,
-  };
+  // Lock corridor position directly to scenario time progress
+  state.positionKm = (state.simElapsedSec / maxTime) * state.segmentLengthKm;
+  applyCsvRowAtTime(state.simElapsedSec, dt);
 }
+
+
 
 // ---- Standalone Browser Physics Engine (Live Mode — Calibrated to Scenario 1) ----
 function stepLocalPhysics(dt) {
